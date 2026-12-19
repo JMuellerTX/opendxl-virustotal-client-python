@@ -382,3 +382,109 @@ class TestAddParams(BaseClientTest):
             sample_dict[VirusTotalApiClient._PARAM_RESOURCE],
             '1,2,3,4'
         )
+
+
+class TestClientMocked(BaseClientTest):
+    """
+    Offline unit tests for VirusTotalApiClient using a mocked DXL client.
+    """
+
+    @staticmethod
+    def _make_client(response_payload=b'{"response_code": 1}',
+                     error_message=None):
+        import json
+        from dxlclient.message import ErrorResponse, Response
+
+        class _FakeDxlClient(object):
+            def __init__(self):
+                self.requests = []
+
+            def sync_request(self, request, timeout=None): # pylint: disable=unused-argument
+                self.requests.append(request)
+                if error_message is not None:
+                    return ErrorResponse(request, error_code=1,
+                                         error_message=error_message)
+                response = Response(request)
+                response.payload = response_payload
+                return response
+
+            @property
+            def last_request(self):
+                return self.requests[-1]
+
+            @property
+            def last_payload(self):
+                return json.loads(self.last_request.payload.decode("utf-8"))
+
+        fake = _FakeDxlClient()
+        return fake, VirusTotalApiClient(fake)
+
+    def test_file_report_single_and_list(self):
+        fake, client = self._make_client()
+        result = client.file_report(SAMPLE_FILE, all_info=True)
+        self.assertEqual({"response_code": 1}, result)
+        self.assertEqual("/opendxl-virustotal/service/vtapi/file/report",
+                         fake.last_request.destination_topic)
+        self.assertEqual({"resource": SAMPLE_FILE, "allinfo": "1"},
+                         fake.last_payload)
+
+        fake, client = self._make_client(
+            response_payload=b'[{"response_code": 1}, {"response_code": 0}]')
+        result = client.file_report(["hash1", "hash2"], all_info=False)
+        self.assertEqual([{"response_code": 1}, {"response_code": 0}], result)
+        self.assertEqual({"resource": "hash1,hash2"}, fake.last_payload)
+
+    def test_file_rescan(self):
+        fake, client = self._make_client()
+        client.file_rescan(SAMPLE_FILE, date=SAMPLE_DATE, period="7",
+                           repeat="3", notify_url="https://example.com/cb",
+                           notify_changes_only=True)
+        self.assertEqual("/opendxl-virustotal/service/vtapi/file/rescan",
+                         fake.last_request.destination_topic)
+        self.assertEqual({
+            "resource": SAMPLE_FILE,
+            "date": SAMPLE_DATE.strftime("%Y%m%d%H%M%S"),
+            "period": "7",
+            "repeat": "3",
+            "notify_url": "https://example.com/cb",
+            "notify_changes_only": "1"
+        }, fake.last_payload)
+
+    def test_url_report_and_scan(self):
+        fake, client = self._make_client()
+        client.url_report([SAMPLE_URL, "https://example.com"],
+                          scan=True, all_info=True)
+        self.assertEqual("/opendxl-virustotal/service/vtapi/url/report",
+                         fake.last_request.destination_topic)
+        self.assertEqual({
+            "resource": SAMPLE_URL + "\nhttps://example.com",
+            "scan": "1",
+            "allinfo": "1"
+        }, fake.last_payload)
+
+        client.url_scan(SAMPLE_URL)
+        self.assertEqual("/opendxl-virustotal/service/vtapi/url/scan",
+                         fake.last_request.destination_topic)
+        self.assertEqual({"url": SAMPLE_URL}, fake.last_payload)
+
+    def test_ip_and_domain_report(self):
+        fake, client = self._make_client()
+        client.ip_report(SAMPLE_IP)
+        self.assertEqual("/opendxl-virustotal/service/vtapi/ip-address/report",
+                         fake.last_request.destination_topic)
+        self.assertEqual({"ip": SAMPLE_IP}, fake.last_payload)
+
+        client.domain_report(SAMPLE_DOMAIN)
+        self.assertEqual("/opendxl-virustotal/service/vtapi/domain/report",
+                         fake.last_request.destination_topic)
+        self.assertEqual({"domain": SAMPLE_DOMAIN}, fake.last_payload)
+
+    def test_error_response_and_invalid_json(self):
+        _, client = self._make_client(error_message="rate limit exceeded")
+        with self.assertRaises(Exception) as context:
+            client.domain_report(SAMPLE_DOMAIN)
+        self.assertIn("rate limit exceeded", str(context.exception))
+
+        _, client = self._make_client(response_payload=b"not-json")
+        with self.assertRaises(ValueError):
+            client.domain_report(SAMPLE_DOMAIN)
